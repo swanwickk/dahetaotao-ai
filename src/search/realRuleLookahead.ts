@@ -19,6 +19,12 @@ export interface LookaheadConfig {
   maxSimEnemiesFull?: number;
   counterWeightAdjust?: number;
   counterWeightFull?: number;
+  /**
+   * V4.2 Exact Final-Turn Horizon: set true when the active faction is taking
+   * the final turn/phase of the game with ZERO enemy phases remaining before game over
+   * (eliminates phantom next-turn counterattack and escape penalties).
+   */
+  noEnemyTurnLeft?: boolean;
 }
 
 export interface EvaluatedCandidate {
@@ -61,6 +67,7 @@ export function searchBestMove3Ply<TState>(
   const topK = cfg.shortlistTopK ?? 4;
   const maxSimEnemies = isImmediateAdjustOnly ? (cfg.maxSimEnemiesAdjust ?? 2) : (cfg.maxSimEnemiesFull ?? 3);
   const counterWeight = isImmediateAdjustOnly ? (cfg.counterWeightAdjust ?? 0.14) : (cfg.counterWeightFull ?? 0.30);
+  const noEnemyTurnLeft = Boolean(cfg.noEnemyTurnLeft);
 
   // Step 1: Score staying + all candidate reachable hexes at Ply-1
   const ply1List: { hexId: string; isStaying: boolean; s1: number }[] = [];
@@ -107,7 +114,7 @@ export function searchBestMove3Ply<TState>(
     const sim = env.cloneForSim(state);
     if (!isStaying) env.simMoveUnit(sim, unit.id, candHex);
 
-    const v0 = evaluateValueForFaction(sim, faction);
+    const v0 = noEnemyTurnLeft ? 0 : evaluateValueForFaction(sim, faction);
     const movedEnemyIds = new Set<string>();
     let movedCount = 0;
     const allUnitsSim = env.getUnits(sim);
@@ -122,9 +129,9 @@ export function searchBestMove3Ply<TState>(
       });
     };
 
-    // Ply-2A: Opportunistic enemy recapture of undefended friendly VP cities
+    // Ply-2A: Opportunistic enemy recapture of undefended friendly VP cities (skipped when no enemy turn remains)
     const redCities = new Set(env.getRedControlledCities(sim));
-    for (let ci = 0; ci < meta.keyCityHexIds.length; ci++) {
+    for (let ci = 0; !noEnemyTurnLeft && ci < meta.keyCityHexIds.length; ci++) {
       const cid = meta.keyCityHexIds[ci];
       const mine = faction === 'RED' ? redCities.has(cid) : !redCities.has(cid);
       if (!mine) continue;
@@ -152,7 +159,7 @@ export function searchBestMove3Ply<TState>(
 
     // Ply-2B: Up to 2..3 high-threat enemies move via REAL pathfinding to seal candHex escapes
     const threatEnemies: { o: AbstractUnit; pri: number }[] = [];
-    for (let m = 0; m < allUnitsSim.length; m++) {
+    for (let m = 0; !noEnemyTurnLeft && m < allUnitsSim.length; m++) {
       const o = allUnitsSim[m];
       if (o.eliminated || !o.hexId || movedEnemyIds.has(o.id) || o.faction !== enemy) continue;
       if (turn <= 2 && o.isStaticGarrison && garrisonSet.has(o.id)) continue;
@@ -198,7 +205,7 @@ export function searchBestMove3Ply<TState>(
     // Ply-2.5 (Zero-Retreat Encirclement) & Ply-3 (Post-Combat Disordered Escape Space + 4-Border Pocket)
     let ply3TrapPenalty = 0;
     let safeInteriorNext = 6;
-    if (!isImmediateAdjustOnly && turn >= 2 && Math.abs(unit.vpOnElimination) > 0 && !env.isCityHex(candHex)) {
+    if (!noEnemyTurnLeft && !isImmediateAdjustOnly && turn >= 2 && Math.abs(unit.vpOnElimination) > 0 && !env.isCityHex(candHex)) {
       let adjEnemyStr = 0;
       let safeRetreatNbs = 0;
       for (let ni = 0; ni < candNbs.length; ni++) {
@@ -214,56 +221,58 @@ export function searchBestMove3Ply<TState>(
       let myStackStr = 0;
       for (let fi = 0; fi < myFriends.length; fi++) myStackStr += myFriends[fi].combatStrength;
 
-      // Ply-2.5: Zero safe retreat hex under credible enemy attack
+      // Ply-2.5: Zero safe retreat hex under credible enemy attack (still active on final turn if enemy acts next)
       if (adjEnemyStr >= myStackStr * 1.15 && safeRetreatNbs === 0) {
         const ratioScale = adjEnemyStr >= myStackStr * 2.0 ? 1.0 : 0.55;
         ply3TrapPenalty += (unit.damaged || unit.disordered ? 0.28 : 0.16) * ratioScale;
       }
 
-      // Ply-3: Next-turn escape space assuming post-combat DG (MP - 1) if under threat
-      const inPostEzoc = env.isInEnemyZoc(sim, candHex, faction);
-      let nextMp = unit.disordered ? Math.max(1, unit.baseMove - 1) : unit.baseMove;
-      if (adjEnemyStr >= myStackStr * 0.9 && !unit.disordered) nextMp = Math.max(1, nextMp - 1);
-      const myNextReach = env.getReachableHexes(sim, unit.id, {
-        phaseKind: 'MAIN_MOVE',
-        overrideMp: nextMp,
-        ignoreMovedFlag: true,
-      });
+      // Ply-3: Next-turn escape space & 2-turn border pocket ONLY apply when a next turn exists (turn < maxTurn)
+      if (turn < meta.maxTurn) {
+        const inPostEzoc = env.isInEnemyZoc(sim, candHex, faction);
+        let nextMp = unit.disordered ? Math.max(1, unit.baseMove - 1) : unit.baseMove;
+        if (adjEnemyStr >= myStackStr * 0.9 && !unit.disordered) nextMp = Math.max(1, nextMp - 1);
+        const myNextReach = env.getReachableHexes(sim, unit.id, {
+          phaseKind: 'MAIN_MOVE',
+          overrideMp: nextMp,
+          ignoreMovedFlag: true,
+        });
 
-      const cap = inPostEzoc ? 4 : 6;
-      safeInteriorNext = 0;
-      for (const nh of myNextReach.keys()) {
-        if (env.isInEnemyZoc(sim, nh, faction)) continue;
-        const nPos = env.parseHexCoord(nh);
-        if (borderDist(nPos.col, nPos.row, meta.mapCols, meta.mapRows) >= 2) {
-          safeInteriorNext++;
-          if (safeInteriorNext >= cap) break;
-        }
-      }
-      if (safeInteriorNext < cap) {
-        const trapFrac = 1 - safeInteriorNext / cap;
-        ply3TrapPenalty += trapFrac * trapFrac * (unit.damaged || unit.disordered ? 0.36 : 0.20);
-      }
-
-      // 4-Border symmetric 2-turn pocket lookahead
-      if (turn >= 3) {
-        const cPos = env.parseHexCoord(candHex);
-        const cBorder = borderDist(cPos.col, cPos.row, meta.mapCols, meta.mapRows);
-        if (cBorder <= 1) {
-          let pinningEnemies = 0;
-          const postUnits = env.getUnits(sim);
-          for (let ei = 0; ei < postUnits.length; ei++) {
-            const o = postUnits[ei];
-            if (o.eliminated || !o.hexId || o.faction !== enemy || o.combatStrength < 3) continue;
-            if (env.hexDistance(candHex, o.hexId) <= 5) {
-              const oPos = env.parseHexCoord(o.hexId);
-              if (borderDist(oPos.col, oPos.row, meta.mapCols, meta.mapRows) > cBorder) pinningEnemies++;
-            }
+        const cap = inPostEzoc ? 4 : 6;
+        safeInteriorNext = 0;
+        for (const nh of myNextReach.keys()) {
+          if (env.isInEnemyZoc(sim, nh, faction)) continue;
+          const nPos = env.parseHexCoord(nh);
+          if (borderDist(nPos.col, nPos.row, meta.mapCols, meta.mapRows) >= 2) {
+            safeInteriorNext++;
+            if (safeInteriorNext >= cap) break;
           }
-          if (unit.damaged || unit.disordered) {
-            if (pinningEnemies >= 1) ply3TrapPenalty += 0.28;
-          } else if (pinningEnemies >= 2 && adjEnemyStr === 0) {
-            ply3TrapPenalty += cBorder === 0 ? 0.22 : 0.14;
+        }
+        if (safeInteriorNext < cap) {
+          const trapFrac = 1 - safeInteriorNext / cap;
+          ply3TrapPenalty += trapFrac * trapFrac * (unit.damaged || unit.disordered ? 0.36 : 0.20);
+        }
+
+        // 4-Border symmetric 2-turn pocket lookahead
+        if (turn >= 3) {
+          const cPos = env.parseHexCoord(candHex);
+          const cBorder = borderDist(cPos.col, cPos.row, meta.mapCols, meta.mapRows);
+          if (cBorder <= 1) {
+            let pinningEnemies = 0;
+            const postUnits = env.getUnits(sim);
+            for (let ei = 0; ei < postUnits.length; ei++) {
+              const o = postUnits[ei];
+              if (o.eliminated || !o.hexId || o.faction !== enemy || o.combatStrength < 3) continue;
+              if (env.hexDistance(candHex, o.hexId) <= 5) {
+                const oPos = env.parseHexCoord(o.hexId);
+                if (borderDist(oPos.col, oPos.row, meta.mapCols, meta.mapRows) > cBorder) pinningEnemies++;
+              }
+            }
+            if (unit.damaged || unit.disordered) {
+              if (pinningEnemies >= 1) ply3TrapPenalty += 0.28;
+            } else if (pinningEnemies >= 2 && adjEnemyStr === 0) {
+              ply3TrapPenalty += cBorder === 0 ? 0.22 : 0.14;
+            }
           }
         }
       }

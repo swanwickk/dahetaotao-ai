@@ -28,7 +28,11 @@ import { buildFastBoardIndex, computeFastReachableHexes, createNeighborCache } f
 import { searchBestMove3Ply } from '../src/search/realRuleLookahead';
 import { createAdamState, hybridDualHeadUpdate, type GameTrace } from '../training/selfPlayTrainer';
 import { evaluateBilateralArenaGate, generateRotatingArenaSeeds } from '../training/bilateralArena';
-import { PRETRAINED_MODEL_META, PRETRAINED_VALUE_NET_PARAMS } from '../weights/pretrained_97k_int16';
+import {
+  PRETRAINED_BLUE_VALUE_NET_PARAMS,
+  PRETRAINED_MODEL_META,
+  PRETRAINED_VALUE_NET_PARAMS,
+} from '../weights/pretrained_97k_int16';
 
 function makeSyntheticGridEnv() {
   const meta: ScenarioMeta = {
@@ -324,6 +328,29 @@ describe('dahetaotao-ai Core Model, Search & Training Verification', () => {
     const openCand = res.candidates.find((c) => c.hexId === '0507')!;
     expect(wallCand.ply3TrapPenalty).toBeGreaterThan(openCand.ply3TrapPenalty);
     expect(res.bestHex).toBe('0507');
+
+    // V4.2 Exact Final-Turn Horizon: when noEnemyTurnLeft=true, skip phantom next-turn Ply-2/Ply-3 penalties
+    const resTerminal = searchBestMove3Ply(
+      env,
+      { ...state, turn: 7 },
+      state.units.r1,
+      ['0104', '0507'],
+      () => 0,
+      () => 0,
+      { noEnemyTurnLeft: true }
+    );
+    const termWall = resTerminal.candidates.find((c) => c.hexId === '0104')!;
+    expect(termWall.ply3TrapPenalty).toBe(0);
+    expect(termWall.simEnemiesMoved).toBe(0);
+
+    // Dual-Brain pretrained weights verification (RED g13 vs BLUE g12 distinct tensors)
+    expect(PRETRAINED_MODEL_META.dualBrain).toBe(true);
+    expect(PRETRAINED_BLUE_VALUE_NET_PARAMS.length).toBe(VN_TOTAL_PARAMS);
+    let diffCnt = 0;
+    for (let i = 0; i < VN_TOTAL_PARAMS; i++) {
+      if (Math.abs(PRETRAINED_VALUE_NET_PARAMS[i] - PRETRAINED_BLUE_VALUE_NET_PARAMS[i]) > 1e-6) diffCnt++;
+    }
+    expect(diffCnt).toBeGreaterThan(1000);
   });
 
   it('enforces unbiased Value Head isolation, opening-only expert BC, and bilateral Arena gating', () => {
