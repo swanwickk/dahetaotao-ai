@@ -1,0 +1,387 @@
+import { describe, expect, it } from 'vitest';
+import type { AbstractUnit, Faction, ScenarioMeta, WargameEnv } from '../src/env/wargameEnv';
+import {
+  backpropPolicySample,
+  backpropValueSample,
+  createRandomInitParams,
+  policyHeadForward,
+  valueNetForward,
+  VN_INPUT_SIZE,
+  VN_OFF_BLUE_PW1,
+  VN_OFF_RED_PW1,
+  VN_OFF_REL,
+  VN_OFF_UATTN,
+  VN_OFF_UW1,
+  VN_OFF_W1,
+  VN_OFF_W2,
+  VN_OFF_W3,
+  VN_OFF_WO,
+  VN_OFF_WQ,
+  VN_POLICY_IN,
+  VN_TOTAL_PARAMS,
+  VN_UNIT_IN,
+} from '../src/model/graphValuePolicyNet';
+import { encodeWeightsInt16Base64, decodeWeightsInt16Base64 } from '../src/model/weightCodec';
+import { fillMovePolicyFeatures, fillUnitGraphFeatures } from '../src/model/featureExtractor';
+import { planRingChainRotation, type RingUnit } from '../src/search/chainEncirclement';
+import { buildFastBoardIndex, computeFastReachableHexes, createNeighborCache } from '../src/pathfinding/fastHexIndex';
+import { searchBestMove3Ply } from '../src/search/realRuleLookahead';
+import { createAdamState, hybridDualHeadUpdate, type GameTrace } from '../training/selfPlayTrainer';
+import { evaluateBilateralArenaGate, generateRotatingArenaSeeds } from '../training/bilateralArena';
+import { PRETRAINED_MODEL_META, PRETRAINED_VALUE_NET_PARAMS } from '../weights/pretrained_97k_int16';
+
+function makeSyntheticGridEnv() {
+  const meta: ScenarioMeta = {
+    mapCols: 10,
+    mapRows: 10,
+    maxTurn: 7,
+    keyCityHexIds: ['0404'],
+    primaryObjectiveHexId: '0404',
+    totalRedUnits: 4,
+    totalBlueUnits: 4,
+  };
+  const parse = (id: string) => ({ col: parseInt(id.slice(0, 2), 10), row: parseInt(id.slice(2, 4), 10) });
+  const fmt = (c: number, r: number) => `${String(c).padStart(2, '0')}${String(r).padStart(2, '0')}`;
+  const getNeighbors = createNeighborCache((id: string) => {
+    const { col, row } = parse(id);
+    const dirs = [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+      [1, 1],
+      [-1, -1],
+    ];
+    const res: string[] = [];
+    for (const [dc, dr] of dirs) {
+      const nc = col + dc;
+      const nr = row + dr;
+      if (nc >= 1 && nc <= 10 && nr >= 1 && nr <= 10) res.push(fmt(nc, nr));
+    }
+    return res;
+  });
+  const dist = (a: string, b: string) => {
+    const pa = parse(a);
+    const pb = parse(b);
+    return Math.max(Math.abs(pa.col - pb.col), Math.abs(pa.row - pb.row));
+  };
+
+  interface MockState {
+    turn: number;
+    units: Record<string, AbstractUnit>;
+    redCities: string[];
+  }
+
+  const env: WargameEnv<MockState> = {
+    getScenarioMeta: () => meta,
+    parseHexCoord: parse,
+    hexDistance: dist,
+    getNeighbors,
+    isUrbanHex: (h) => h === '0404',
+    isCityHex: (h) => h === '0404',
+    getTurn: (s) => s.turn,
+    getPhaseName: () => 'RED_MOVE_1',
+    isImmediateAdjustPhase: () => false,
+    getUnits: (s) => Object.values(s.units),
+    getUnitById: (s, id) => s.units[id],
+    getUnitsAtHex: (s, h, f) =>
+      Object.values(s.units).filter((u) => !u.eliminated && u.hexId === h && (!f || u.faction === f)),
+    getRedControlledCities: (s) => s.redCities,
+    computeLiveScore: (s) => s.redCities.length,
+    isInEnemyZoc: (s, h, f) => {
+      if (h === '0404') return false;
+      const enemy: Faction = f === 'RED' ? 'BLUE' : 'RED';
+      return getNeighbors(h).some((nb) =>
+        Object.values(s.units).some((u) => !u.eliminated && u.hexId === nb && u.faction === enemy)
+      );
+    },
+    getReachableHexes: (s, uid, ov) => {
+      const u = s.units[uid];
+      const idx = buildFastBoardIndex(Object.values(s.units), uid, u.faction, {
+        getNeighbors,
+        isUrbanHex: (h) => h === '0404',
+        blocksZocEdge: () => false,
+      });
+      const mp = ov?.overrideMp ?? u.remainingMp;
+      const raw = computeFastReachableHexes(u.hexId!, mp, u.countsTowardStacking, 2, idx, {
+        getNeighbors,
+        isUrbanHex: (h) => h === '0404',
+        blocksZocEdge: () => false,
+        stepTerrainCost: () => 1,
+        isRiverNoBridge: () => false,
+      });
+      const out = new Map<string, { hexId: string; cost: number }>();
+      for (const [k, v] of raw.entries()) out.set(k, { hexId: v.hexId, cost: v.cost });
+      return out;
+    },
+    cloneForSim: (s) => ({
+      turn: s.turn,
+      redCities: [...s.redCities],
+      units: Object.fromEntries(Object.entries(s.units).map(([k, v]) => [k, { ...v }])),
+    }),
+    simMoveUnit: (s, uid, toHex) => {
+      s.units[uid].hexId = toHex;
+    },
+  };
+
+  return { env, getNeighbors };
+}
+
+describe('dahetaotao-ai Core Model, Search & Training Verification', () => {
+  it('decodes pretrained 97,419 Int16 weights cleanly and maintains < 5e-5 quantization error', () => {
+    expect(PRETRAINED_VALUE_NET_PARAMS.length).toBe(VN_TOTAL_PARAMS);
+    expect(VN_TOTAL_PARAMS).toBe(97419);
+    expect(PRETRAINED_MODEL_META.paramCount).toBe(97419);
+    for (let i = 0; i < PRETRAINED_VALUE_NET_PARAMS.length; i++) {
+      expect(Number.isFinite(PRETRAINED_VALUE_NET_PARAMS[i])).toBe(true);
+    }
+
+    const encoded = encodeWeightsInt16Base64(PRETRAINED_VALUE_NET_PARAMS);
+    expect(encoded.count).toBe(VN_TOTAL_PARAMS);
+    expect(encoded.maxAbsError).toBeLessThan(5e-5);
+    const decoded = decodeWeightsInt16Base64(encoded.base64, encoded.scale, encoded.count);
+    expect(decoded.length).toBe(VN_TOTAL_PARAMS);
+    for (let i = 0; i < 200; i += 17) {
+      expect(Math.abs(decoded[i] - PRETRAINED_VALUE_NET_PARAMS[i])).toBeLessThan(5e-5);
+    }
+  });
+
+  it('produces finite forward outputs and exact analytical gradients matching finite differences', () => {
+    const params = createRandomInitParams(42);
+    const feat = new Float64Array(VN_INPUT_SIZE);
+    for (let i = 0; i < VN_INPUT_SIZE; i++) feat[i] = Math.sin(i * 0.37) * 0.5;
+    const nU = 4;
+    const unitFlat = new Float64Array(nU * VN_UNIT_IN);
+    for (let u = 0; u < nU; u++) {
+      unitFlat[u * VN_UNIT_IN + 0] = u < 2 ? 1 : -1;
+      for (let k = 1; k < VN_UNIT_IN; k++) {
+        unitFlat[u * VN_UNIT_IN + k] = Math.cos((u + 1) * k * 0.29) * 0.4;
+      }
+    }
+
+    const target = 0.75;
+    const pred0 = valueNetForward(params, feat, unitFlat, nU);
+    expect(Number.isFinite(pred0)).toBe(true);
+
+    const grad = new Float64Array(VN_TOTAL_PARAMS);
+    backpropValueSample(params, grad, feat, unitFlat, nU, target, 1.0, false);
+
+    // Check numerical gradients across EVERY layer of the Value + Graph Self-Attention network
+    const probeIndices = [
+      3,
+      VN_OFF_UW1 + 5,
+      VN_OFF_WQ + 11,
+      VN_OFF_WO + 7,
+      VN_OFF_REL + 2,
+      VN_OFF_UATTN + 13,
+      VN_OFF_W1 + 42,
+      VN_OFF_W2 + 19,
+      VN_OFF_W3 + 4,
+    ];
+    const eps = 1e-6;
+    for (const idx of probeIndices) {
+      const orig = params[idx];
+      params[idx] = orig + eps;
+      const lp = 0.5 * Math.pow(valueNetForward(params, feat, unitFlat, nU) - target, 2);
+      params[idx] = orig - eps;
+      const lm = 0.5 * Math.pow(valueNetForward(params, feat, unitFlat, nU) - target, 2);
+      params[idx] = orig;
+      const numGrad = (lp - lm) / (2 * eps);
+      expect(Math.abs(grad[idx] - numGrad)).toBeLessThan(1e-5);
+    }
+
+    // Check Policy Head analytical gradients (both RED & BLUE)
+    const numCands = 4;
+    const candFlat = new Float64Array(numCands * VN_POLICY_IN);
+    for (let i = 0; i < candFlat.length; i++) candFlat[i] = Math.sin(i * 0.21) * 0.5;
+    for (const faction of ['RED', 'BLUE'] as const) {
+      const pGrad = new Float64Array(VN_TOTAL_PARAMS);
+      const chosen = 2;
+      backpropPolicySample(params, pGrad, candFlat, numCands, chosen, faction, 1.0, 0.0);
+      const baseOff = faction === 'RED' ? VN_OFF_RED_PW1 : VN_OFF_BLUE_PW1;
+      for (const idx of [baseOff + 3, baseOff + 50, baseOff + VN_POLICY_IN * 96 + 5]) {
+        const orig = params[idx];
+        const evalLoss = () => {
+          const logits = Array.from({ length: numCands }, (_, c) =>
+            policyHeadForward(params, candFlat.subarray(c * VN_POLICY_IN, (c + 1) * VN_POLICY_IN), faction)
+          );
+          const m = Math.max(...logits);
+          const exps = logits.map((x) => Math.exp(x - m));
+          const sum = exps.reduce((a, b) => a + b, 0);
+          return -Math.log(exps[chosen] / sum);
+        };
+        params[idx] = orig + eps;
+        const lp = evalLoss();
+        params[idx] = orig - eps;
+        const lm = evalLoss();
+        params[idx] = orig;
+        const numGrad = (lp - lm) / (2 * eps);
+        expect(Math.abs(pGrad[idx] - numGrad)).toBeLessThan(1e-5);
+      }
+    }
+  });
+
+  it('closes a 6-hex encirclement ring via BFS multi-hop chain rotation while respecting solo-guard safety at source', () => {
+    const ring = ['R0', 'R1', 'R2', 'R3', 'R4', 'R5'];
+    // R0 is empty; R1 has a support unit + mover; R2 has 2 strong units (source stack)
+    const units: RingUnit[] = [
+      { id: 'sup1', hexId: 'R1', combatStrength: 1, isSupportUnit: true, canMove: false },
+      { id: 'u1', hexId: 'R1', combatStrength: 5, canMove: true },
+      { id: 'u2', hexId: 'R2', combatStrength: 5, canMove: true },
+      { id: 'u3', hexId: 'R2', combatStrength: 4, canMove: true },
+      { id: 'u4', hexId: 'R3', combatStrength: 4, canMove: false },
+      { id: 'u5', hexId: 'R4', combatStrength: 4, canMove: false },
+      { id: 'u6', hexId: 'R5', combatStrength: 4, canMove: false },
+    ];
+    const reach = new Map<string, Set<string>>([
+      ['u1', new Set(['R0', 'R2'])],
+      ['u2', new Set(['R1', 'R3'])],
+      ['u3', new Set(['R1', 'R3'])],
+    ]);
+    // sup1 cannot be left solo at R1; chain must continue to R2 so u2 replaces u1 at R1!
+    const steps = planRingChainRotation(ring, units, new Set(), reach, (_hx, rem) => !rem.isSupportUnit);
+    expect(steps).toEqual([
+      { unitId: 'u1', fromHex: 'R1', toHex: 'R0' },
+      { unitId: 'u2', fromHex: 'R2', toHex: 'R1' },
+    ]);
+  });
+
+  it('extracts unit/policy features and uses Real-Rule 3-Ply lookahead to avoid edge traps', () => {
+    const { env } = makeSyntheticGridEnv();
+    const state = {
+      turn: 4,
+      redCities: [],
+      units: {
+        r1: {
+          id: 'r1',
+          faction: 'RED' as const,
+          hexId: '0204',
+          eliminated: false,
+          onReinforceTrack: false,
+          damaged: true,
+          disordered: false,
+          movedThisPhase: false,
+          remainingMp: 4,
+          baseMove: 4,
+          combatStrength: 3,
+          vpOnElimination: -2,
+          countsTowardStacking: true,
+        },
+        b1: {
+          id: 'b1',
+          faction: 'BLUE' as const,
+          hexId: '0404',
+          eliminated: false,
+          onReinforceTrack: false,
+          damaged: false,
+          disordered: false,
+          movedThisPhase: false,
+          remainingMp: 4,
+          baseMove: 4,
+          combatStrength: 6,
+          vpOnElimination: 1,
+          countsTowardStacking: true,
+        },
+        b2: {
+          id: 'b2',
+          faction: 'BLUE' as const,
+          hexId: '0405',
+          eliminated: false,
+          onReinforceTrack: false,
+          damaged: false,
+          disordered: false,
+          movedThisPhase: false,
+          remainingMp: 4,
+          baseMove: 4,
+          combatStrength: 5,
+          vpOnElimination: 1,
+          countsTowardStacking: true,
+        },
+      },
+    };
+
+    const uBuf = new Float64Array(36 * VN_UNIT_IN);
+    const nU = fillUnitGraphFeatures(uBuf, env, state);
+    expect(nU).toBe(3);
+
+    const pBuf = new Float64Array(VN_POLICY_IN);
+    fillMovePolicyFeatures(pBuf, env, state, state.units.r1, '0104', -1);
+    expect(pBuf[13]).toBe(1); // damaged flag
+
+    const reach = [...env.getReachableHexes(state, 'r1').keys()];
+    expect(reach.length).toBeGreaterThan(3);
+
+    // Compare border corner hex '0101' vs open interior hex '0407' under flat Ply-1 scores
+    const res = searchBestMove3Ply(
+      env,
+      state,
+      state.units.r1,
+      ['0104', '0507'],
+      () => 0,
+      () => 0
+    );
+    const wallCand = res.candidates.find((c) => c.hexId === '0104')!;
+    const openCand = res.candidates.find((c) => c.hexId === '0507')!;
+    expect(wallCand.ply3TrapPenalty).toBeGreaterThan(openCand.ply3TrapPenalty);
+    expect(res.bestHex).toBe('0507');
+  });
+
+  it('enforces unbiased Value Head isolation, opening-only expert BC, and bilateral Arena gating', () => {
+    const params = createRandomInitParams(7);
+    const adam = createAdamState();
+    const makeTrace = (finalScore: number, turn: number, isStay: boolean): GameTrace => {
+      const cand = new Array<number>(2 * VN_POLICY_IN).fill(0);
+      cand[24] = 0.1;
+      cand[25] = 0.2;
+      cand[26] = isStay ? 0.1 : 0.4;
+      cand[27] = isStay ? 0.2 : 0.5;
+      return {
+        featuresFlat: new Array<number>(VN_INPUT_SIZE).fill(0.1),
+        unitFeatsPerState: [new Array<number>(VN_UNIT_IN).fill(0.1)],
+        numUnitsPerState: [1],
+        turns: [turn],
+        numStates: 1,
+        finalScore,
+        policySamples: [{ candFeatsFlat: cand, numCands: 2, chosenIdx: 0, faction: 'RED', turn }],
+      };
+    };
+
+    const expertT3 = makeTrace(2, 3, false);
+    const stayTrace = makeTrace(3, 1, true);
+    const selfPlayWin = makeTrace(2, 4, false);
+    const metrics = hybridDualHeadUpdate(params, adam, [expertT3, stayTrace, selfPlayWin], 0.001, 0.0004, {
+      expertTraces: new Set([expertT3]),
+      maxExpertBcTurn: 2,
+    });
+    // Expert trace excluded from Value Head (only 2 self-play traces counted), expert T3 skipped for BC, stay skipped!
+    expect(metrics.valSamples).toBe(2);
+    expect(metrics.redPolSamples).toBe(1);
+
+    // Bilateral Arena gatekeeper
+    const seeds1 = generateRotatingArenaSeeds(1, 24);
+    const seeds2 = generateRotatingArenaSeeds(2, 24);
+    expect(seeds1.length).toBe(24);
+    expect(seeds1[0]).not.toBe(seeds2[0]);
+
+    const promote = evaluateBilateralArenaGate(
+      1900,
+      { games: 24, sumScore: 12, redMoved: 90, redMovable: 100, redCasualties: 36, blueCasualties: 60 },
+      { games: 24, sumScore: -12, redMoved: 90, redMovable: 100, redCasualties: 48, blueCasualties: 48 },
+      { games: 24, sumScore: 0, redMoved: 90, redMovable: 100, redCasualties: 40, blueCasualties: 40 },
+      { games: 24, sumScore: 0, redMoved: 90, redMovable: 100, redCasualties: 40, blueCasualties: 40 }
+    );
+    expect(promote.promoted).toBe(true);
+    expect(promote.bilateralMargin).toBeCloseTo(0.5);
+    expect(promote.newElo).toBeGreaterThan(1900);
+
+    const rollback = evaluateBilateralArenaGate(
+      1900,
+      { games: 24, sumScore: -24, redMoved: 90, redMovable: 100, redCasualties: 50, blueCasualties: 40 },
+      { games: 24, sumScore: 12, redMoved: 90, redMovable: 100, redCasualties: 40, blueCasualties: 50 },
+      { games: 24, sumScore: 0, redMoved: 90, redMovable: 100, redCasualties: 40, blueCasualties: 40 },
+      { games: 24, sumScore: 0, redMoved: 90, redMovable: 100, redCasualties: 40, blueCasualties: 40 }
+    );
+    expect(rollback.promoted).toBe(false);
+    expect(rollback.shouldRollback).toBe(true);
+  });
+});

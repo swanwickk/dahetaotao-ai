@@ -1,0 +1,96 @@
+# dahetaotao-ai
+
+> **轻量级六角格兵棋神经网络 AI 架构、自博弈训练框架、特征协议与预训练权重开源仓库**  
+> *Lightweight 97k-Parameter Unit-Graph Self-Attention Neural Network, Real-Rule 3-Ply Lookahead & Self-Play RL Framework for Hex-and-Counter Wargames*
+
+---
+
+## 版权与开源范围声明
+
+本仓库仅公开作者原创的 **神经网络架构代码、抽象环境接口、特征协议文档、真实规则三步前瞻算法、自博弈训练框架、O(1) 寻路预索引模板、预训练纯数学权重（97,419 参数）与技术总结文章**。
+
+为充分尊重桌面兵棋原作品版权，本仓库 **完全不包含** 任何商业桌游或《大河滔滔》本体的以下内容：
+- 不包含任何可游玩的游戏客户端、网页界面或美术底图；
+- 不包含地图地形/河流/公路/铁路坐标数据；
+- 不包含历史部队算子表（战力、移动力、初设与增援数据）；
+- 不包含战斗结果表（CRT）及完整游戏规则裁决引擎；
+- 不包含任何真实对局轨迹数据。
+
+---
+
+## 核心技术亮点
+
+![轻量级神经网络模型（97,419 参数）与真实规则三步前瞻架构](./docs/images/fig2_nn_architecture.png)
+
+- **97,419 参数轻量级单位图自注意力网络**（`src/model/graphValuePolicyNet.ts`）：以活跃单位为图节点（20 维/单位），经 4 头带 10 桶空间/阵营关系偏置的图自注意力与 4 头池化输出 192 维动态拓扑上下文，接入共享价值头（`320 → 192 → 96 → 1 + 128 Skip`）与红/蓝完全解耦的独立策略头（各 `32 → 96 → 1`）。纯 TypeScript 零第三方运行依赖，附完整解析反向传播。
+- **基于真实规则的三步前瞻搜索**（`src/search/realRuleLookahead.ts`）：摒弃脱离地形与控制区的直线近似估算，直接调用抽象环境的真实合法寻路接口完成敌军反扑推演（Ply-2）、战后零退路合围检测（Ply-2.5）与遭袭混乱后的下回合安全腹地脱险空间评估（Ply-3）。
+- **图论 BFS 链式合围补位**（`src/search/chainEncirclement.ts`）：通过最短链式滑步规划消除叠放冗余、闭合六角格物理合围环。
+- **O(1) 棋盘占用/控制区哈希预索引与邻格缓存**（`src/pathfinding/fastHexIndex.ts`）：显著降低寻路与 ZOC 判定开销，使三步前瞻与并发自博弈吞吐提升 3.5×–5×。
+- **无偏双头自博弈训练与双边擂台门控**（`training/selfPlayTrainer.ts`、`training/bilateralArena.ts`）：严格隔离价值头无偏同分布训练（`TD(λ)`, `γ=0.997`）与分阵营策略头优势加权回归（AWR + 过滤原地不动 + 对称精英池 + 仅开局前两回合专家引导），并以轮换种子红蓝换边擂台自动拦截退化。
+- **Int16 Base64 极简量化**（`src/model/weightCodec.ts`、`weights/pretrained_97k_int16.ts`）：将 97,419 个浮点参数压缩至约 260 KB，最大绝对量化误差 `4.27 × 10⁻⁵`，适合纯前端浏览器离线部署。
+
+---
+
+## 目录结构
+
+```text
+dahetaotao-ai/
+├── README.md
+├── LICENSE
+├── docs/
+│   ├── article.md                   # 技术长文《以〈大河滔滔〉为例，使用神经网络训练兵棋 AI 初探》
+│   ├── FEATURE_SPEC.md              # 128 维全局 / 20 维单位 / 32 维候选落点完整特征协议
+│   └── images/                      # 文章高清架构图、训练演进曲线、前瞻对照图与基准表
+├── src/
+│   ├── env/
+│   │   ├── wargameEnv.ts            # 抽象六角格兵棋环境接口（完全解耦具体游戏）
+│   │   └── scenarioMeta.example.ts  # 虚构占位剧本配置示例
+│   ├── model/
+│   │   ├── graphValuePolicyNet.ts   # 97,419 参数单位图自注意力 + 双头网络（前向 + 精确反向传播）
+│   │   ├── featureExtractor.ts      # 基于抽象环境的 20 维单位特征与 32 维候选策略特征提取
+│   │   └── weightCodec.ts           # Float64 ↔ Int16 Base64 量化编解码
+│   ├── search/
+│   │   ├── realRuleLookahead.ts     # 基于真实寻路的三步前瞻搜索框架
+│   │   └── chainEncirclement.ts     # BFS 六角格链式轮转合围算法
+│   └── pathfinding/
+│       └── fastHexIndex.ts          # O(1) 棋盘占用/ZOC 预索引与高速 Dijkstra 模板
+├── training/
+│   ├── selfPlayTrainer.ts           # 无偏价值头 TD(λ) + 分阵营 AWR + 对称精英池更新器
+│   └── bilateralArena.ts            # 轮换随机种子红蓝换边擂台与退化回滚守门器
+├── weights/
+│   └── pretrained_97k_int16.ts      # 97,419 参数 Int16 量化预训练权重（纯数学矩阵）
+└── tests/
+    └── model.test.ts                # 权重解码、前向推理、数值梯度校验、三步前瞻与训练器自检
+```
+
+---
+
+## 快速验证与接入指引
+
+### 1. 运行类型检查与算法自检测试
+
+```bash
+npm install
+npm run typecheck
+npm test
+```
+
+测试套件使用合成随机状态与极简测试桩自动验证：
+- 预训练 97,419 参数 Int16 权重解码与量化精度（`< 5e-5`）；
+- 价值头与红/蓝策略头前向推理与有限差分**数值梯度一致性校验**；
+- `planRingChainRotation` 链式合围闭环与 `FastBoardIndex` O(1) 寻路一致性；
+- `searchBestMove3Ply` 识别边界受困与开阔腹地脱险的能力；
+- `hybridDualHeadUpdate` 与 `evaluateBilateralArenaGate` 训练及门控逻辑。
+
+### 2. 接入你自己的兵棋引擎
+
+1. 实现 `src/env/wargameEnv.ts` 中定义的 `WargameEnv<TState>` 接口，提供你自己的地图拓扑、合法寻路与状态推演；
+2. 参照 `docs/FEATURE_SPEC.md` 填充 128 维全局特征（或按自身兵棋调整维度），复用 `src/model/featureExtractor.ts` 提取单位图与候选落点特征；
+3. 调用 `training/selfPlayTrainer.ts` 与 `training/bilateralArena.ts` 开展并发自博弈训练，并使用 `src/model/weightCodec.ts` 将训练成果量化导出至前端或桌面端。
+
+---
+
+## 延伸阅读
+
+- 技术长文：[docs/article.md](./docs/article.md)
+- 特征协议规范：[docs/FEATURE_SPEC.md](./docs/FEATURE_SPEC.md)
