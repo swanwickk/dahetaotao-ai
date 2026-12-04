@@ -25,6 +25,13 @@ export interface LookaheadConfig {
    * (eliminates phantom next-turn counterattack and escape penalties).
    */
   noEnemyTurnLeft?: boolean;
+  /**
+   * V4.5 Real-Pathfinder Road/Rail Dash Extension: returns true if an enemy unit
+   * can travel at reduced road/rail MP cost, widening the Ply-2 candidate scan
+   * from `baseMove + 2` to `baseMove + 4` while still validating exact legal reach
+   * via `env.getReachableHexes` (zero straight-line false positives).
+   */
+  canUseRoadDash?: (unit: AbstractUnit) => boolean;
 }
 
 export interface EvaluatedCandidate {
@@ -165,7 +172,8 @@ export function searchBestMove3Ply<TState>(
       if (turn <= 2 && o.isStaticGarrison && garrisonSet.has(o.id)) continue;
       if (o.combatStrength < 2) continue;
       const d = env.hexDistance(candHex, o.hexId);
-      const maxD = isImmediateAdjustOnly ? 2 : o.baseMove + 2;
+      const roadExt = !isImmediateAdjustOnly && cfg.canUseRoadDash?.(o) ? 4 : 2;
+      const maxD = isImmediateAdjustOnly ? 2 : o.baseMove + roadExt;
       if (d >= 2 && d <= maxD) {
         threatEnemies.push({ o, pri: o.combatStrength * 2.2 + (o.isArmor ? 2.5 : 0) - d * 1.4 });
       }
@@ -203,9 +211,17 @@ export function searchBestMove3Ply<TState>(
     const nnCounterDelta = Math.min(0, vAfter - v0);
 
     // Ply-2.5 (Zero-Retreat Encirclement) & Ply-3 (Post-Combat Disordered Escape Space + 4-Border Pocket)
+    // V4.5: Also activate Ply-2.5/Ply-3 during immediate-adjust phases for already damaged/disordered VP units
+    // so wounded units verify their follow-up escape mobility after opponent adjustment.
     let ply3TrapPenalty = 0;
     let safeInteriorNext = 6;
-    if (!noEnemyTurnLeft && !isImmediateAdjustOnly && turn >= 2 && Math.abs(unit.vpOnElimination) > 0 && !env.isCityHex(candHex)) {
+    if (
+      !noEnemyTurnLeft &&
+      (!isImmediateAdjustOnly || unit.damaged || unit.disordered) &&
+      turn >= 2 &&
+      Math.abs(unit.vpOnElimination) > 0 &&
+      !env.isCityHex(candHex)
+    ) {
       let adjEnemyStr = 0;
       let safeRetreatNbs = 0;
       for (let ni = 0; ni < candNbs.length; ni++) {
@@ -227,8 +243,8 @@ export function searchBestMove3Ply<TState>(
         ply3TrapPenalty += (unit.damaged || unit.disordered ? 0.28 : 0.16) * ratioScale;
       }
 
-      // Ply-3: Next-turn escape space & 2-turn border pocket ONLY apply when a next turn exists (turn < maxTurn)
-      if (turn < meta.maxTurn) {
+      // Ply-3: Next-turn escape space & 2-turn border pocket ONLY apply when a follow-up move exists
+      if (turn < meta.maxTurn || isImmediateAdjustOnly) {
         const inPostEzoc = env.isInEnemyZoc(sim, candHex, faction);
         let nextMp = unit.disordered ? Math.max(1, unit.baseMove - 1) : unit.baseMove;
         if (adjEnemyStr >= myStackStr * 0.9 && !unit.disordered) nextMp = Math.max(1, nextMp - 1);

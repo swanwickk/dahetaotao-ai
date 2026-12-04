@@ -498,5 +498,54 @@ describe('dahetaotao-ai Core Model, Search & Training Verification', () => {
     const enemyStr = (h: string) => (h === 'E_TGT' ? 10 : h === 'E_SIDE1' ? 10 : h === 'E_SIDE2' ? 5 : 0);
     expect(isThreeSidedEnemyPocket('POCKET', 'E_TGT', 3, pocketNbs, enemyStr)).toBe(true);
     expect(isThreeSidedEnemyPocket('POCKET', 'E_TGT', 6, pocketNbs, enemyStr)).toBe(false);
+
+    // V4.5 real-pathfinder road-dash Ply-2 extension & vulnerable adjust-phase Ply-3 check
+    expect(PRETRAINED_MODEL_META.architectureTag).toContain('v4.5');
+    const { env } = makeSyntheticGridEnv();
+    const adjustEnv = { ...env, isImmediateAdjustPhase: () => true };
+    const redUnit: AbstractUnit = {
+      id: 'red_wounded',
+      faction: 'RED',
+      hexId: '0202',
+      combatStrength: 2,
+      baseMove: 5,
+      remainingMp: 4,
+      damaged: true,
+      disordered: true,
+      eliminated: false,
+      onReinforceTrack: false,
+      movedThisPhase: false,
+      countsTowardStacking: true,
+      vpOnElimination: -2,
+    };
+    const bluePinner: AbstractUnit = {
+      id: 'blue_pinner',
+      faction: 'BLUE',
+      hexId: '0302',
+      combatStrength: 6,
+      baseMove: 4,
+      remainingMp: 4,
+      damaged: false,
+      disordered: false,
+      eliminated: false,
+      onReinforceTrack: false,
+      movedThisPhase: false,
+      countsTowardStacking: true,
+      vpOnElimination: 1,
+    };
+    const stV45 = { turn: 3, redCities: ['0404'], units: { red_wounded: redUnit, blue_pinner: bluePinner } };
+    const resV45 = searchBestMove3Ply(
+      adjustEnv,
+      stV45,
+      redUnit,
+      ['0101', '0505'],
+      () => 0,
+      () => 0,
+      { canUseRoadDash: () => true }
+    );
+    const cornerCand = resV45.candidates.find((c) => c.hexId === '0101');
+    const openCand = resV45.candidates.find((c) => c.hexId === '0505');
+    expect(cornerCand!.ply3TrapPenalty).toBeGreaterThan(openCand!.ply3TrapPenalty);
+    expect(resV45.bestHex).toBe('0505');
   });
 });

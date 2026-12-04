@@ -23,7 +23,7 @@ export const PRETRAINED_MODEL_META: PretrainedModelMeta = {
   quantization: 'int16-symmetric-base64',
   maxQuantError: 0.0000427,
   selfPlayGames: 32800,
-  architectureTag: 'unit-graph-attn-4h-3ply-v4.4-dual',
+  architectureTag: 'unit-graph-attn-4h-3ply-v4.5-dual',
   dualBrain: true,
 };
 
