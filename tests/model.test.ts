@@ -377,13 +377,36 @@ describe('dahetaotao-ai Core Model, Search & Training Verification', () => {
     const expertT3 = makeTrace(2, 3, false);
     const stayTrace = makeTrace(3, 1, true);
     const selfPlayWin = makeTrace(2, 4, false);
-    const metrics = hybridDualHeadUpdate(params, adam, [expertT3, stayTrace, selfPlayWin], 0.001, 0.0004, {
+    selfPlayWin.searchSamples = [
+      { feat: new Array<number>(VN_INPUT_SIZE).fill(0.1), unitFlat: new Array<number>(VN_UNIT_IN).fill(0.1), numUnits: 1, searchValRed: -1.5, faction: 'RED' },
+      { feat: new Array<number>(VN_INPUT_SIZE).fill(0.2), unitFlat: new Array<number>(VN_UNIT_IN).fill(0.1), numUnits: 1, searchValRed: -0.5, faction: 'RED' },
+    ];
+    const shiftedWin = makeTrace(2, 4, false);
+    shiftedWin.searchSamples = [
+      { feat: new Array<number>(VN_INPUT_SIZE).fill(0.1), unitFlat: new Array<number>(VN_UNIT_IN).fill(0.1), numUnits: 1, searchValRed: 8.5, faction: 'RED' },
+      { feat: new Array<number>(VN_INPUT_SIZE).fill(0.2), unitFlat: new Array<number>(VN_UNIT_IN).fill(0.1), numUnits: 1, searchValRed: 9.5, faction: 'RED' },
+    ];
+    const pCopy1 = new Float64Array(params);
+    const pCopy2 = new Float64Array(params);
+    const m1 = hybridDualHeadUpdate(pCopy1, createAdamState(), [expertT3, stayTrace, selfPlayWin], 0.001, 0.0004, {
       expertTraces: new Set([expertT3]),
       maxExpertBcTurn: 2,
+      distillWeight: 0.25,
+      redOnly: true,
+    });
+    const m2 = hybridDualHeadUpdate(pCopy2, createAdamState(), [expertT3, stayTrace, shiftedWin], 0.001, 0.0004, {
+      expertTraces: new Set([expertT3]),
+      maxExpertBcTurn: 2,
+      distillWeight: 0.25,
+      redOnly: true,
     });
     // Expert trace excluded from Value Head (only 2 self-play traces counted), expert T3 skipped for BC, stay skipped!
-    expect(metrics.valSamples).toBe(2);
-    expect(metrics.redPolSamples).toBe(1);
+    expect(m1.valSamples).toBe(2);
+    expect(m1.distillSamples).toBe(2);
+    expect(m1.redPolSamples).toBe(1);
+    // Zero-mean alignment invariant: adding +10.0 constant shift to all search targets produces IDENTICAL distillMse & parameter update!
+    expect(m1.distillMse).toBeCloseTo(m2.distillMse, 10);
+    expect(pCopy1[150]).toBeCloseTo(pCopy2[150], 10);
 
     // Bilateral Arena gatekeeper
     const seeds1 = generateRotatingArenaSeeds(1, 24);
