@@ -161,9 +161,11 @@ export interface MoveOrderUnit {
 }
 
 /**
- * Symmetric Urgent-Escape Dynamic Move Ordering (T2+):
- *   1. Chain rotation order (chainOrder DESC)
- *   2. Urgent escape: damaged/disordered VP units pinned in EZOC or on a map edge (T2+)
+ * V4.4 Symmetric Severity-Ranked Urgent-Escape Dynamic Move Ordering (T2+):
+ *   1. Severity-ranked urgent escape (T2+): damaged/disordered VP units pinned in EZOC or on a map edge
+ *      move BEFORE healthy teammates AND rank by entrapment severity (DG+DMG > DMG/DG, map edge, 0/1 safe exits),
+ *      preventing teammates from accidentally blocking a trapped unit's sole escape hex.
+ *   2. Chain rotation order (chainOrder DESC — active at T1 when urgentScore === 0, preserving Turn-1 ring rotation)
  *   3. Role priority & combat strength DESC
  */
 export function sortUnitsUrgentEscapeFirst<T extends MoveOrderUnit>(
@@ -173,23 +175,56 @@ export function sortUnitsUrgentEscapeFirst<T extends MoveOrderUnit>(
     isAdjustOnly?: boolean;
     isInEnemyZoc: (hexId: string) => boolean;
     isBorderHex: (hexId: string) => boolean;
+    countSafeEscapes?: (hexId: string) => number;
   }
 ): T[] {
   const urgentScore = (u: T): number => {
     if (ctx.turn < 2 || ctx.isAdjustOnly || !u.hexId) return 0;
     if (!(u.damaged || u.disordered) || Math.abs(u.vpOnElimination) <= 0) return 0;
-    return ctx.isInEnemyZoc(u.hexId) || ctx.isBorderHex(u.hexId) ? 1 : 0;
+    const onEdge = ctx.isBorderHex(u.hexId);
+    const inEzoc = ctx.isInEnemyZoc(u.hexId);
+    if (!inEzoc && !onEdge) return 0;
+    const safeEsc = ctx.countSafeEscapes ? ctx.countSafeEscapes(u.hexId) : 2;
+    return (u.damaged && u.disordered ? 4 : 2) + (onEdge ? 2 : 0) + (safeEsc === 0 ? 2 : safeEsc === 1 ? 1 : 0);
   };
   return [...units].sort((a, b) => {
-    const ca = a.chainOrder ?? 0;
-    const cb = b.chainOrder ?? 0;
-    if (ca !== cb) return cb - ca;
     const ua = urgentScore(a);
     const ub = urgentScore(b);
     if (ua !== ub) return ub - ua;
+    const ca = a.chainOrder ?? 0;
+    const cb = b.chainOrder ?? 0;
+    if (ca !== cb) return cb - ca;
     const ra = a.primaryRolePriority ?? 0;
     const rb = b.primaryRolePriority ?? 0;
     if (ra !== rb) return rb - ra;
     return b.combatStrength - a.combatStrength;
   });
+}
+
+/**
+ * V4.4 Symmetric Three-Sided Enemy Pocket Detector:
+ * Returns true when stepping into `candHex` to attack `targetHex` would simultaneously place a unit
+ * adjacent to >= 2 OTHER enemy-occupied hexes whose combined combat strength is >= `strengthRatio * unitStrength`
+ * (default 3.0×). Surgically blocks suicidal isolated pocket dives while leaving normal frontline assaults untouched.
+ */
+export function isThreeSidedEnemyPocket(
+  candHex: string,
+  targetHex: string,
+  unitStrength: number,
+  neighbors: readonly string[],
+  getEnemyStrengthAtHex: (hexId: string) => number,
+  strengthRatio = 3.0
+): boolean {
+  let extEnemyHexes = 0;
+  let extEnemyStr = 0;
+  for (let i = 0; i < neighbors.length; i++) {
+    const nh = neighbors[i];
+    if (nh === targetHex || nh === candHex) continue;
+    const s = getEnemyStrengthAtHex(nh);
+    if (s > 0) {
+      extEnemyHexes++;
+      extEnemyStr += s;
+    }
+  }
+  return extEnemyHexes >= 2 && extEnemyStr >= unitStrength * strengthRatio;
 }

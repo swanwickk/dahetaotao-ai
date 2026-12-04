@@ -24,7 +24,11 @@ import {
 import { encodeWeightsInt16Base64, decodeWeightsInt16Base64 } from '../src/model/weightCodec';
 import { fillMovePolicyFeatures, fillUnitGraphFeatures } from '../src/model/featureExtractor';
 import { planRingChainRotation, type RingUnit } from '../src/search/chainEncirclement';
-import { solveCombinatorialCombatPlan, sortUnitsUrgentEscapeFirst } from '../src/search/combinatorialCombat';
+import {
+  isThreeSidedEnemyPocket,
+  solveCombinatorialCombatPlan,
+  sortUnitsUrgentEscapeFirst,
+} from '../src/search/combinatorialCombat';
 import { buildFastBoardIndex, computeFastReachableHexes, createNeighborCache } from '../src/pathfinding/fastHexIndex';
 import { searchBestMove3Ply } from '../src/search/realRuleLookahead';
 import { createAdamState, hybridDualHeadUpdate, type GameTrace } from '../training/selfPlayTrainer';
@@ -473,14 +477,26 @@ describe('dahetaotao-ai Core Model, Search & Training Verification', () => {
     expect(firePlan.actionKind).toBe('SUPPORT_FIRE');
     expect(firePlan.totalGain).toBeCloseTo(0.60, 5);
 
-    // Urgent-escape move ordering on Turn 4: damaged EZOC unit moves before stronger healthy unit
+    // Urgent-escape move ordering on Turn 4 (V4.4 severity-ranked): trapped edge unit with 0 safe exits moves BEFORE open-EZOC wounded unit AND BEFORE healthy unit
     const ordered = sortUnitsUrgentEscapeFirst(
       [
         { id: 'healthy_strong', hexId: '0505', damaged: false, disordered: false, vpOnElimination: -2, combatStrength: 6 },
-        { id: 'wounded_ezoc', hexId: '0404', damaged: true, disordered: false, vpOnElimination: -2, combatStrength: 3 },
+        { id: 'wounded_open_ezoc', hexId: '0404', damaged: true, disordered: false, vpOnElimination: -2, combatStrength: 2 },
+        { id: 'wounded_edge_trapped', hexId: '0105', damaged: true, disordered: false, vpOnElimination: -2, combatStrength: 2 },
       ],
-      { turn: 4, isInEnemyZoc: (h) => h === '0404', isBorderHex: () => false }
+      {
+        turn: 4,
+        isInEnemyZoc: (h) => h === '0404' || h === '0105',
+        isBorderHex: (h) => h === '0105',
+        countSafeEscapes: (h) => (h === '0105' ? 0 : 2),
+      }
     );
-    expect(ordered[0].id).toBe('wounded_ezoc');
+    expect(ordered.map((u) => u.id)).toEqual(['wounded_edge_trapped', 'wounded_open_ezoc', 'healthy_strong']);
+
+    // V4.4 3-sided enemy pocket guard: blocks weak unit diving between >=2 other heavy enemy hexes (>=3x str), allows strong breakthrough unit
+    const pocketNbs = ['E_TGT', 'E_SIDE1', 'E_SIDE2', 'OPEN1', 'OPEN2', 'OPEN3'];
+    const enemyStr = (h: string) => (h === 'E_TGT' ? 10 : h === 'E_SIDE1' ? 10 : h === 'E_SIDE2' ? 5 : 0);
+    expect(isThreeSidedEnemyPocket('POCKET', 'E_TGT', 3, pocketNbs, enemyStr)).toBe(true);
+    expect(isThreeSidedEnemyPocket('POCKET', 'E_TGT', 6, pocketNbs, enemyStr)).toBe(false);
   });
 });
