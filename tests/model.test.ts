@@ -24,6 +24,7 @@ import {
 import { encodeWeightsInt16Base64, decodeWeightsInt16Base64 } from '../src/model/weightCodec';
 import { fillMovePolicyFeatures, fillUnitGraphFeatures } from '../src/model/featureExtractor';
 import { planRingChainRotation, type RingUnit } from '../src/search/chainEncirclement';
+import { solveCombinatorialCombatPlan, sortUnitsUrgentEscapeFirst } from '../src/search/combinatorialCombat';
 import { buildFastBoardIndex, computeFastReachableHexes, createNeighborCache } from '../src/pathfinding/fastHexIndex';
 import { searchBestMove3Ply } from '../src/search/realRuleLookahead';
 import { createAdamState, hybridDualHeadUpdate, type GameTrace } from '../training/selfPlayTrainer';
@@ -410,5 +411,53 @@ describe('dahetaotao-ai Core Model, Search & Training Verification', () => {
     );
     expect(rollback.promoted).toBe(false);
     expect(rollback.shouldRollback).toBe(true);
+  });
+
+  it('allocates shared attackers via combinatorial Branch-and-Bound and orders urgent-escape units first (V4.3)', () => {
+    // Target A can be hit at 4:1 (+0.55) using shared u1 + u2 + u3, OR at 3:1 (+0.42) using exclusive u2 + u3.
+    // Target B can be hit at 4:1 (+0.52) using shared u1 + u4.
+    // Greedy picks u1+u2+u3 -> A (+0.55); Combinatorial picks (u2+u3 -> A) + (u1+u4 -> B) = +0.94!
+    const plan = solveCombinatorialCombatPlan([
+      {
+        defenderHexId: 'T_A',
+        options: [
+          { draft: 'A_full', defenderHexId: 'T_A', attackerIds: ['u1', 'u2', 'u3'], gain: 0.55 },
+          { draft: 'A_excl', defenderHexId: 'T_A', attackerIds: ['u2', 'u3'], gain: 0.42 },
+        ],
+      },
+      {
+        defenderHexId: 'T_B',
+        options: [{ draft: 'B_combo', defenderHexId: 'T_B', attackerIds: ['u1', 'u4'], gain: 0.52 }],
+      },
+    ]);
+    expect(plan.actionKind).toBe('COMBAT');
+    expect(plan.totalGain).toBeCloseTo(0.94, 5);
+    expect(plan.selectedBattles.map((b) => b.draft)).toEqual(['B_combo', 'A_excl']);
+
+    // Fire-support synergy: firing sfUnit on T_A before u2+u3 assault yields higher phase EV
+    const firePlan = solveCombinatorialCombatPlan(
+      [
+        {
+          defenderHexId: 'T_A',
+          options: [
+            { draft: 'A_with_sf', defenderHexId: 'T_A', attackerIds: ['sfUnit', 'u2'], gain: 0.50 },
+            { draft: 'A_no_sf', defenderHexId: 'T_A', attackerIds: ['u2'], gain: 0.36 },
+          ],
+        },
+      ],
+      { supportFire: { unitId: 'sfUnit', targetHexId: 'T_A', gain: 0.20, synergyBonus: 0.04 } }
+    );
+    expect(firePlan.actionKind).toBe('SUPPORT_FIRE');
+    expect(firePlan.totalGain).toBeCloseTo(0.60, 5);
+
+    // Urgent-escape move ordering on Turn 4: damaged EZOC unit moves before stronger healthy unit
+    const ordered = sortUnitsUrgentEscapeFirst(
+      [
+        { id: 'healthy_strong', hexId: '0505', damaged: false, disordered: false, vpOnElimination: -2, combatStrength: 6 },
+        { id: 'wounded_ezoc', hexId: '0404', damaged: true, disordered: false, vpOnElimination: -2, combatStrength: 3 },
+      ],
+      { turn: 4, isInEnemyZoc: (h) => h === '0404', isBorderHex: () => false }
+    );
+    expect(ordered[0].id).toBe('wounded_ezoc');
   });
 });
