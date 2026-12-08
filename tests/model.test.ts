@@ -38,6 +38,22 @@ import {
   PRETRAINED_MODEL_META,
   PRETRAINED_VALUE_NET_PARAMS,
 } from '../weights/pretrained_97k_int16';
+import {
+  combineDualHeadScore,
+  computeHexX4V9,
+  createV9Scratch,
+  policyHeadForwardV9,
+  V9_HEX_IN,
+  valueNetForwardV9,
+  VN_V9_TOTAL_PARAMS,
+  type AbstractHexTopology,
+} from '../src/model/hexConvTransformerV9';
+import { planJointPhaseSymmetric, selectNextJointPlanMove } from '../src/search/jointPhasePlanner';
+import {
+  PRETRAINED_V9_BLUE_PARAMS,
+  PRETRAINED_V9_MODEL_META,
+  PRETRAINED_V9_RED_PARAMS,
+} from '../weights/pretrained_173k_v9_dual_int16';
 
 function makeSyntheticGridEnv() {
   const meta: ScenarioMeta = {
@@ -547,5 +563,149 @@ describe('dahetaotao-ai Core Model, Search & Training Verification', () => {
     const openCand = resV45.candidates.find((c) => c.hexId === '0505');
     expect(cornerCand!.ply3TrapPenalty).toBeGreaterThan(openCand!.ply3TrapPenalty);
     expect(resV45.bestHex).toBe('0505');
+  });
+
+  it('decodes v9.0 Dual-Brain 173,358x2 weights and runs HexConv + Entity Transformer + Dual-Head Hazard forward pass', () => {
+    expect(PRETRAINED_V9_MODEL_META.dualBrain).toBe(true);
+    expect(PRETRAINED_V9_MODEL_META.paramCount).toBe(VN_V9_TOTAL_PARAMS);
+    expect(PRETRAINED_V9_RED_PARAMS.length).toBe(VN_V9_TOTAL_PARAMS);
+    expect(PRETRAINED_V9_BLUE_PARAMS.length).toBe(VN_V9_TOTAL_PARAMS);
+
+    let diffCount = 0;
+    for (let i = 0; i < VN_V9_TOTAL_PARAMS; i++) {
+      if (Math.abs(PRETRAINED_V9_RED_PARAMS[i] - PRETRAINED_V9_BLUE_PARAMS[i]) > 1e-6) diffCount++;
+    }
+    expect(diffCount).toBeGreaterThan(10000);
+
+    // Build a synthetic 16-hex 4x4 abstract topology (zero copyrighted map data)
+    const numHexes = 16;
+    const neighbors: number[][] = [];
+    const idToIndex: Record<string, number> = {};
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) {
+        const idx = r * 4 + c;
+        idToIndex[`0${c + 1}0${r + 1}`] = idx;
+        const nb: number[] = [];
+        if (c > 0) nb.push(idx - 1);
+        if (c < 3) nb.push(idx + 1);
+        if (r > 0) nb.push(idx - 4);
+        if (r < 3) nb.push(idx + 4);
+        neighbors.push(nb);
+      }
+    }
+    const topo: AbstractHexTopology = { numHexes, neighbors, idToIndex };
+    const sc = createV9Scratch(numHexes);
+    const feat = new Float64Array(VN_INPUT_SIZE).fill(0.15);
+    const unitFlat = new Float64Array(2 * VN_UNIT_IN);
+    unitFlat[0] = 1;
+    unitFlat[1] = 0.5;
+    unitFlat[VN_UNIT_IN] = -1;
+    unitFlat[VN_UNIT_IN + 1] = 0.6;
+    const hexFeat = new Float32Array(numHexes * V9_HEX_IN);
+    hexFeat[0 * V9_HEX_IN] = 1;
+    hexFeat[0 * V9_HEX_IN + 9] = 0.5;
+    hexFeat[5 * V9_HEX_IN] = 1;
+    hexFeat[5 * V9_HEX_IN + 13] = 0.6;
+
+    const [vRed, hRed] = valueNetForwardV9(PRETRAINED_V9_RED_PARAMS, feat, unitFlat, 2, hexFeat, topo, sc);
+    const [vBlue, hBlue] = valueNetForwardV9(PRETRAINED_V9_BLUE_PARAMS, feat, unitFlat, 2, hexFeat, topo, sc);
+    expect(Number.isFinite(vRed)).toBe(true);
+    expect(Number.isFinite(vBlue)).toBe(true);
+    expect(hRed).not.toBeNull();
+    expect(hBlue).not.toBeNull();
+    expect(hRed!).toBeGreaterThanOrEqual(0);
+    expect(hBlue!).toBeGreaterThanOrEqual(0);
+
+    // Dual-head threshold penalty applies on Turn 2+ when hazard > thresh, and is disabled during setup
+    const scoreSetup = combineDualHeadScore(1.0, 2.0, 'RED', 0.48, 0.52, 1, true);
+    const scoreT1 = combineDualHeadScore(1.0, 2.0, 'RED', 0.48, 0.52, 1, false);
+    const scoreT3 = combineDualHeadScore(1.0, 2.0, 'RED', 0.48, 0.52, 3, false);
+    expect(scoreSetup).toBeCloseTo(1.0, 6);
+    expect(scoreT1).toBeLessThan(scoreSetup);
+    expect(scoreT3).toBeLessThan(scoreT1);
+
+    // Spatial- & move-context-conditioned v9 policy forward pass
+    computeHexX4V9(PRETRAINED_V9_RED_PARAMS, hexFeat, topo, sc);
+    const polFeat = new Float64Array(VN_POLICY_IN).fill(0.2);
+    const lg = policyHeadForwardV9(PRETRAINED_V9_RED_PARAMS, polFeat, sc.hexX4, 0, 1, 'RED', sc);
+    expect(Number.isFinite(lg)).toBe(true);
+  });
+
+  it('plans joint multi-unit phase moves and prioritizes critically trapped evacuation & vacating order', () => {
+    const { env } = makeSyntheticGridEnv();
+    const uTrapped: AbstractUnit = {
+      id: 'red_trapped',
+      faction: 'RED',
+      hexId: '0102',
+      combatStrength: 3,
+      baseMove: 5,
+      remainingMp: 5,
+      damaged: true,
+      disordered: false,
+      eliminated: false,
+      onReinforceTrack: false,
+      movedThisPhase: false,
+      countsTowardStacking: true,
+      vpOnElimination: -2,
+    };
+    const uSupport: AbstractUnit = {
+      id: 'red_support',
+      faction: 'RED',
+      hexId: '0202',
+      combatStrength: 5,
+      baseMove: 5,
+      remainingMp: 5,
+      damaged: false,
+      disordered: false,
+      eliminated: false,
+      onReinforceTrack: false,
+      movedThisPhase: false,
+      countsTowardStacking: true,
+      vpOnElimination: -2,
+    };
+    const uBlue: AbstractUnit = {
+      id: 'blue_guard',
+      faction: 'BLUE',
+      hexId: '0103',
+      combatStrength: 5,
+      baseMove: 4,
+      remainingMp: 4,
+      damaged: false,
+      disordered: false,
+      eliminated: false,
+      onReinforceTrack: false,
+      movedThisPhase: false,
+      countsTowardStacking: true,
+      vpOnElimination: 1,
+    };
+    const st = {
+      turn: 4,
+      redCities: ['0404'],
+      units: { red_trapped: uTrapped, red_support: uSupport, blue_guard: uBlue },
+    };
+
+    const plan = planJointPhaseSymmetric(env, st, 'RED', ['red_trapped', 'red_support'], {
+      scoreLead: 1,
+      evalUnitCandidate: (_s, u, h) => {
+        const p = env.parseHexCoord(h);
+        // Prefer interior hexes away from edge
+        return p.col * 0.3 + p.row * 0.2 + (u.id === 'red_trapped' && h === '0402' ? 1.0 : 0);
+      },
+      evalPhaseEnd: (_orig, after) => {
+        const ut = env.getUnitById(after, 'red_trapped')!;
+        const us = env.getUnitById(after, 'red_support')!;
+        const pt = env.parseHexCoord(ut.hexId!);
+        const ps = env.parseHexCoord(us.hexId!);
+        return {
+          score: pt.col * 0.8 + ps.col * 0.4,
+          unitRisk: new Map([['red_trapped', 1.2]]),
+        };
+      },
+    });
+
+    expect(plan.targets.size).toBeGreaterThan(0);
+    const nextMove = selectNextJointPlanMove(env, st, 'RED', plan, (u) => (u.id === 'red_trapped' ? 6 : 0));
+    expect(nextMove).not.toBeNull();
+    expect(nextMove!.unitId).toBe('red_trapped');
   });
 });

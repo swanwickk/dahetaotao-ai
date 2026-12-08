@@ -1,7 +1,7 @@
 {
   "name": "dahetaotao-ai",
-  "version": "1.0.0",
-  "description": "Lightweight 97k-parameter Unit-Graph Self-Attention Neural Network, Real-Rule 3-Ply Lookahead, and Self-Play RL Framework for Hex-and-Counter Wargames (Algorithm, Feature Spec & Pretrained Weights Only — No Game Assets)",
+  "version": "2.0.0",
+  "description": "v9.0 173k×2 Dual-Brain HexConv + Entity Transformer, Dual-Head Hazard, Symmetric Multi-Unit Joint Phase Planner, and Self-Play RL Framework for Hex-and-Counter Wargames (Algorithm, Feature Spec & Pretrained Weights Only — No Game Assets)",
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
